@@ -186,7 +186,7 @@ if (workerType === config.jobTypes.YOUTUBE_UPLOAD) {
     youTubeService = new YouTubeService(redis);
 }
 
-if (workerType === config.jobTypes.GENERAL) {
+if (workerType === config.jobTypes.GENERAL || workerType === config.jobTypes.GENERAL_BACKGROUND) {
     generalService = new GeneralService(redis);
 }
 
@@ -371,7 +371,7 @@ async function processJob(job, preclaimed = false) {
                 logger.warn(`Error executing LiteLLM job: ${liteLlmError.message}`);
                 throw liteLlmError;
             }
-        } else if (job.type === config.jobTypes.GENERAL) {
+        } else if (job.type === config.jobTypes.GENERAL || job.type === config.jobTypes.GENERAL_BACKGROUND) {
             if (!generalService) {
                 generalService = new GeneralService(redis);
             }

@@ -33,6 +33,7 @@ const config = {
     ZOOM_SCAN_TRASH: 'zoom_scan_trash',
     YOUTUBE_UPLOAD: 'youtube_upload',
     GENERAL: 'general',
+    GENERAL_BACKGROUND: 'general_background',
   },
   recovery: {
     requeueMaxAgeHours: 3,
