@@ -138,7 +138,7 @@ if (workerType === config.jobTypes.BACKUP) {
     backupService = new BackupService();
 }
 
-if (workerType === config.jobTypes.WHATSAPP) {
+if ([config.jobTypes.WHATSAPP, config.jobTypes.WHATSAPP_OTP].includes(workerType)) {
     whatsAppService = new WhatsAppService(redis);
 }
 
@@ -322,7 +322,7 @@ async function processJob(job, preclaimed = false) {
             }
 
             result = await emailService.sendEmail(job.payload);
-        } else if (job.type === config.jobTypes.WHATSAPP && whatsAppService) {
+        } else if ([config.jobTypes.WHATSAPP, config.jobTypes.WHATSAPP_OTP].includes(job.type) && whatsAppService) {
             if (!job.payload.message) {
                 throw new Error('Message is required for WhatsApp');
             }
@@ -474,7 +474,8 @@ async function processJob(job, preclaimed = false) {
             await redis.publish('worker:job-failed', JSON.stringify({
                 jobId: job.id,
                 workerId,
-                error: error.message
+                error: error.message,
+                permanent: error.permanent === true
             }));
             logger.debug(`Published job failure event for job ${job.id}`);
         } catch (pubError) {

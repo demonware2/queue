@@ -9,13 +9,14 @@ class Job {
         const {
             isRetryEnabled = false,
             retryDelay = 1,
-            retryCount = 5
+            retryCount = 5,
+            notBefore = null
         } = options;
 
         const result = await this.db.run(
-            `INSERT INTO jobs (type, payload, status, is_retry_enabled, retry_delay, retry_count, created_at, updated_at) 
-             VALUES (?, ?, ?, ?, ?, ?, datetime('now', 'localtime'), datetime('now', 'localtime'))`,
-            [type, JSON.stringify(payload), 'pending', isRetryEnabled, retryDelay, retryCount]
+            `INSERT INTO jobs (type, payload, status, is_retry_enabled, retry_delay, retry_count, next_attempt_at, created_at, updated_at) 
+             VALUES (?, ?, ?, ?, ?, ?, datetime(?, 'unixepoch', 'localtime'), datetime('now', 'localtime'), datetime('now', 'localtime'))`,
+            [type, JSON.stringify(payload), 'pending', isRetryEnabled, retryDelay, retryCount, notBefore]
         );
         return result.lastID;
     }
@@ -69,9 +70,9 @@ class Job {
             const job = await this.getById(id);
             if (!job) return;
 
-            const { manageRetry = true } = options ?? {};
+            const { manageRetry = true, permanent = false } = options ?? {};
 
-            if (manageRetry && job.is_retry_enabled && job.attempts < job.retry_count) {
+            if (manageRetry && !permanent && job.is_retry_enabled && job.attempts < job.retry_count) {
                 const d = new Date(Date.now() + Math.max(job.retry_delay * 60 * 60 * 1000, config.retry.minDelayMinutes * 60 * 1000));
                 const pad = (n) => String(n).padStart(2, '0');
                 const nextAttemptAt = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;

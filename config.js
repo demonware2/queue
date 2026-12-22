@@ -13,6 +13,7 @@ const config = {
   jobTypes: {
     EMAIL: 'email',
     WHATSAPP: 'whatsapp',
+    WHATSAPP_OTP: 'whatsapp_otp',
     SMS: 'sms',
     NOTIFICATION: 'notification',
     CRONJOB: 'cronjob',

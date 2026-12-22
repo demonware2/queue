@@ -29,7 +29,7 @@ async function startServer() {
             console.log(`Job ${data.jobId} completed by worker ${data.workerId}`);
         },
         onJobFailed: async (data) => {
-            await jobModel.updateStatus(data.jobId, 'failed', data.workerId, { error: data.error });
+            await jobModel.updateStatus(data.jobId, 'failed', data.workerId, { error: data.error }, { permanent: data.permanent === true });
             await scheduleRetry(jobModel, queueService, data.jobId);
             await workerModel.updateStatus(data.workerId, 'idle');
             console.log(`Job ${data.jobId} failed on worker ${data.workerId}. Error: ${data.error}`);
@@ -52,6 +52,8 @@ async function startServer() {
     app.post('/api/jobs', async (req, res) => {
         try {
             const { type, payload } = req.body;
+            const notBefore = Math.floor(Number(req.body.notBefore)) || 0;
+            const isDeferred = notBefore > Date.now() / 1000;
 
             if (!type || !payload) {
                 return res.status(400).json({ error: 'Type and payload are required' });
@@ -202,9 +204,12 @@ async function startServer() {
                 jobPayload._recovery = recoveryOptions;
             }
 
-            const jobId = await jobModel.create(type, jobPayload, retryOptions);
+            const jobId = await jobModel.create(type, jobPayload, { ...retryOptions, notBefore: isDeferred ? notBefore : null });
 
-            await queueService.addJob(jobId, type, jobPayload);
+            // A deferred job stays in the database; an idle worker takes it through getNextPending() once it is due.
+            if (!isDeferred) {
+                await queueService.addJob(jobId, type, jobPayload);
+            }
 
             console.log('Job retry config (resolved):', retryOptions);
 

@@ -2,10 +2,16 @@ const sqlite3 = require('sqlite3');
 const { open } = require('sqlite');
 const nodemailer = require('nodemailer');
 
+function isPermanentRecipientError(error) {
+  const code = Number(error?.responseCode);
+  if (error?.code !== 'EENVELOPE' || !(code >= 500 && code < 600)) {
+    return false;
+  }
+  return !/\b5\.[47]\.\d|limit|quota|relay|too many/i.test(error.response || error.message || '');
+}
+
 class EmailService {
   constructor() {
-    // Per-module state map
-    // module => { mainTransporter, backupTransporter, mainConfig, backupConfig, serviceConfig, useBackup, mainStatus, lastStatusChangeAt, lastHealthCheckAt }
     this.modules = new Map();
     this.configDbPath = process.env.CONFIG_DB_PATH;
     this.logDbPath = process.env.LOG_DB_PATH;
@@ -48,7 +54,6 @@ class EmailService {
       let useBackup = false;
       let mainStatus = 'unknown';
 
-      // Try to build main transporter
       try {
         mainTransporter = nodemailer.createTransport({
           host: mainConfig.smtp_host,
@@ -99,7 +104,6 @@ class EmailService {
         }
       }
 
-      // Decide initial useBackup only if allowed and needed
       if (!mainTransporter && backupTransporter && serviceConfig.fail_over == 1) {
         useBackup = true;
         mainStatus = 'down';
@@ -205,6 +209,11 @@ class EmailService {
   async sendEmail(emailOptions) {
     const targetModule = emailOptions.module || 'Global';
 
+    if (emailOptions.expiresAt && Date.now() / 1000 >= emailOptions.expiresAt) {
+      await this.logEmailAttempt(emailOptions, null, new Error('Skipped: expired before it could be sent'), targetModule);
+      return { success: false, skipped: 'expired' };
+    }
+
     if (!this.modules.has(targetModule)) {
       console.log(`Email module '${targetModule}' not initialized yet, initializing...`);
       await this.init(targetModule);
@@ -251,7 +260,7 @@ class EmailService {
         }
       }
 
-      const { module, text, ...emailToSend } = emailOptions;
+      const { module, text, queuePriority, expiresAt, ...emailToSend } = emailOptions;
 
       try {
         result = await transporter.sendMail(emailToSend);
@@ -310,6 +319,9 @@ class EmailService {
         throw sendError;
       }
     } catch (error) {
+      if (isPermanentRecipientError(error)) {
+        error.permanent = true;
+      }
       console.error(`Failed to send email for module '${moduleForLog}':`, error);
       if (!result) {
         this.logEmailAttempt(emailOptions, null, error, moduleForLog, false);

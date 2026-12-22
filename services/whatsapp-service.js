@@ -1,485 +1,310 @@
 const axios = require('axios');
+const crypto = require('crypto');
 const dotenv = require('dotenv');
 const Redis = require('ioredis');
 const config = require('../config');
 
 dotenv.config();
 
+// Published by App\Services\Whatsapp\WhatsappSettings in SIROUM, which owns and validates these rules.
+const SETTINGS_KEY = 'whatsapp:sending_rules';
+const RESULT_KEY = 'delayed_log:whatsapp_result';
+const RESULT_TTL_SECONDS = 7 * 86400;
+const WIB_OFFSET_MS = 7 * 3600 * 1000;
+const DAY_MS = 86400 * 1000;
+const FAILURES_BEFORE_PAUSE = 5;
+const READY_WAIT_MS = 45000;
+const OTP_READY_WAIT_MS = 10000;
+const OTP_MIN_LIFETIME_SECONDS = 60;
+const POLL_MS = 15000;
+const RESERVE_LUA = `
+local now = tonumber(ARGV[1])
+local isOtp = ARGV[9] == '1'
+if redis.call('EXISTS', KEYS[4]) == 1 then return {'duplicate', 0} end
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - 86400000)
+if not isOtp and redis.call('ZCOUNT', KEYS[1], now - 1800000, '+inf') >= tonumber(ARGV[3]) then return {'limit_30_minutes', 0} end
+if not isOtp and redis.call('ZCOUNT', KEYS[1], now - 18000000, '+inf') >= tonumber(ARGV[4]) then return {'limit_5_hours', 0} end
+if redis.call('ZCOUNT', KEYS[1], ARGV[6], '+inf') >= tonumber(ARGV[5]) then return {'limit_day', 0} end
+local perRecipient = tonumber(ARGV[7])
+if not isOtp and perRecipient > 0 and tonumber(redis.call('GET', KEYS[3]) or '0') >= perRecipient then return {'limit_recipient', 0} end
+if isOtp and tonumber(redis.call('GET', KEYS[6]) or '0') >= tonumber(ARGV[11]) then return {'limit_otp', 0} end
+local nextAt = tonumber(redis.call('GET', isOtp and KEYS[5] or KEYS[2]) or '0')
+if nextAt > now then return {'delay', nextAt - now} end
+redis.call('ZADD', KEYS[1], now, ARGV[8])
+redis.call('PEXPIRE', KEYS[1], 86400000)
+local otpDelay = tonumber(ARGV[10])
+local wait = tonumber(ARGV[2])
+if isOtp then
+  wait = math.max(otpDelay, tonumber(redis.call('GET', KEYS[2]) or '0') - now)
+  if redis.call('INCR', KEYS[6]) == 1 then redis.call('EXPIRE', KEYS[6], 3600) end
+else
+  redis.call('INCR', KEYS[3])
+  redis.call('EXPIRE', KEYS[3], 172800)
+end
+redis.call('SET', KEYS[2], now + wait, 'PX', wait + 1000)
+redis.call('SET', KEYS[5], now + otpDelay, 'PX', otpDelay + 1000)
+redis.call('SET', KEYS[4], '1', 'PX', 600000)
+return {'ok', 0}
+`;
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 class WhatsAppService {
     constructor(redisInstance = null) {
         this.defaultBaseUrl = process.env.WHATSAPP_API_URL || 'http://localhost:7827';
-
-        this.defaultDelayMs = parseInt(process.env.WHATSAPP_DELAY_MS || '25000');
-        this.minDelayMs = parseInt(process.env.WHATSAPP_MIN_DELAY_MS || '20000');
-        this.maxDelayMs = parseInt(process.env.WHATSAPP_MAX_DELAY_MS || '30000');
-
-        this.initialized = new Map();
-
-        this.limitCount = config.whatsapp?.limitCount || 80;
-        this.limitWindowSeconds = (config.whatsapp?.limitWindowHours || 2) * 3600;
-        this.redisKey = 'whatsapp:limit:count';
-
-        if (redisInstance) {
-            this.redis = redisInstance;
-        } else {
-            this.redis = new Redis(config.redis);
-        }
-
-        this.REDIS_LOCK_KEY = 'whatsapp:global_lock';
-        this.REDIS_QUEUE_KEY = 'whatsapp:processing_queue';
-
-        this.wablasToken = process.env.WABLAS_TOKEN || '';
-        this.wablasSecret = process.env.WABLAS_SECRET || '';
-        this.wablasBaseUrl = process.env.WABLAS_BASE_URL || 'https://bdg.wablas.com/api';
+        this.redis = redisInstance || new Redis(config.redis);
+        this.queueUrl = `http://localhost:${config.server.port}`;
+        this.pollMs = POLL_MS;
+        this.readyWaitMs = READY_WAIT_MS;
     }
 
-    async _checkRateLimit() {
+    sendMessage(payload) {
+        if (!payload.number) throw new Error('Number is required for WhatsApp message');
+        return this._run(payload, String(payload.number), false);
+    }
+
+    sendGroupMessage(payload) {
+        if (!payload.groupId) throw new Error('Group ID is required for WhatsApp group message');
+        return this._run(payload, String(payload.groupId), true);
+    }
+
+    async _run(payload, target, isGroup) {
+        const baseUrl = payload.baseUrl || this.defaultBaseUrl;
+        const outcome = await this._attempt(payload, target, isGroup, baseUrl);
+
+        await this._report(payload, target, baseUrl, outcome);
+        if (payload.isOtp && outcome.status !== 'sent') {
+            await this._requestEmailCopy(payload);
+        }
+        console.log(`[WhatsApp] ${outcome.status}${outcome.reason ? ` (${outcome.reason})` : ''} ref ${payload.reference || '-'}`);
+
+        if (outcome.status === 'failed') {
+            const error = new Error(`WhatsApp failed: ${outcome.reason}${outcome.detail ? ` - ${outcome.detail}` : ''}`);
+            error.permanent = true;
+            throw error;
+        }
+
+        return { success: outcome.status === 'sent', ...outcome };
+    }
+
+    // Rules are read again on every turn, so turning sending off also stops messages that are already waiting.
+    async _attempt(payload, target, isGroup, baseUrl) {
         while (true) {
-            const count = await this.redis.get(this.redisKey);
-            const currentCount = count ? parseInt(count) : 0;
+            let settings;
+            try {
+                settings = await this._readSettings();
+            } catch (error) {
+                console.error('[WhatsApp] Settings could not be read:', error.message);
+                return { status: 'skipped', reason: 'settings_unavailable' };
+            }
 
-            if (currentCount >= this.limitCount) {
-                const ttl = await this.redis.ttl(this.redisKey);
+            const blocked = this._blockedBySettings(settings, payload);
+            if (blocked) return { status: 'skipped', reason: blocked };
 
-                if (ttl === -2) {
-                    continue;
-                }
+            const engine = await this._engineState(baseUrl, payload.isOtp ? OTP_READY_WAIT_MS : this.readyWaitMs);
+            const useWablas = !engine.ready;
+            if (!isGroup && await this._consentIsGone(payload, target, engine)) {
+                return { status: 'skipped', reason: 'no_consent' };
+            }
+            if (useWablas && !isGroup) {
+                return { status: 'skipped', reason: engine.paused ? 'paused' : 'engine_offline' };
+            }
+            if (useWablas && settings.wablas_fallback_enabled !== 'true') {
+                return { status: 'skipped', reason: engine.paused ? 'paused' : 'engine_offline' };
+            }
 
-                if (ttl === -1) {
-                    await this.redis.expire(this.redisKey, this.limitWindowSeconds);
-                    console.log(`[WhatsAppService] Limit active but no expiry found. Resetting to ${this.limitWindowSeconds}s.`);
-                    await new Promise(resolve => setTimeout(resolve, 5000));
-                    continue;
-                }
-
-                const waitTimeMs = (ttl * 1000) + 1000;
-                const finalWaitMs = Math.min(waitTimeMs, 300000);
-
-                console.log(`[WhatsAppService] Rate limit reached (${currentCount}/${this.limitCount}). Waiting ${Math.round(finalWaitMs / 1000)}s for reset...`);
-                await new Promise(resolve => setTimeout(resolve, finalWaitMs));
+            const reservation = await this._reserve(engine.sender, target, payload.message, settings, isGroup, payload.isOtp === true);
+            if (reservation.result === 'delay') {
+                await sleep(Math.min(reservation.waitMs, this.pollMs));
                 continue;
             }
-
-            const newCount = await this.redis.incr(this.redisKey);
-
-            if (newCount === 1) {
-                await this.redis.expire(this.redisKey, this.limitWindowSeconds);
-            } else {
-                const ttl = await this.redis.ttl(this.redisKey);
-                if (ttl === -1) {
-                    await this.redis.expire(this.redisKey, this.limitWindowSeconds);
-                }
+            if (reservation.result !== 'ok') {
+                return { status: 'skipped', reason: reservation.result };
             }
 
-            if (newCount <= this.limitCount) {
-                console.log(`[WhatsAppService] Rate limit check passed: ${newCount}/${this.limitCount}`);
-                return true;
-            }
-
-            console.log(`[WhatsAppService] Limit exceeded after increment: ${newCount}/${this.limitCount}. Retrying wait...`);
+            return useWablas
+                ? this._sendViaWablas(target, payload.message, isGroup)
+                : this._sendViaEngine(payload, target, isGroup, baseUrl, engine, settings);
         }
     }
 
-    async init(baseUrl = null) {
-        const targetUrl = baseUrl || this.defaultBaseUrl;
-
-        if (this.initialized.get(targetUrl)) {
-            return true;
-        }
-
-        try {
-            const response = await axios.get(`${targetUrl}/status`, {
-                timeout: 10000,
-                validateStatus: null
-            });
-
-            if (response.status !== 200) {
-                console.error(`[${targetUrl}] WhatsApp API returned status: ${response.status}`);
-                return false;
-            }
-
-            if (response.data && response.data.ready) {
-                console.log(`[${targetUrl}] WhatsApp service initialized successfully`);
-                this.initialized.set(targetUrl, true);
-                return true;
-            } else {
-                console.error(`[${targetUrl}] WhatsApp API is not ready:`, response.data);
-                return false;
-            }
-        } catch (error) {
-            console.error(`[${targetUrl}] Failed to initialize WhatsApp service:`, error.message);
-            return false;
-        }
+    async _readSettings() {
+        const raw = await this.redis.get(SETTINGS_KEY);
+        if (!raw) throw new Error('SIROUM has not published the sending rules yet');
+        return JSON.parse(raw);
     }
 
-    async acquireGlobalLock(maxWaitMs = 300000) {
-        const lockId = `${Date.now()}-${Math.random()}`;
-        const startTime = Date.now();
+    _blockedBySettings(settings, payload, now = Date.now()) {
+        if (settings.sending_enabled !== 'true') return 'sending_off';
 
-        console.log(`[WhatsApp] Attempting to acquire global lock (lockId: ${lockId})...`);
-
-        while (Date.now() - startTime < maxWaitMs) {
-            const result = await this.redis.set(
-                this.REDIS_LOCK_KEY,
-                lockId,
-                'PX', 600000,
-                'NX'
-            );
-
-            if (result === 'OK') {
-                console.log(`[WhatsApp] ✅ Global lock acquired (lockId: ${lockId})`);
-                return lockId;
-            }
-
-            await new Promise(resolve => setTimeout(resolve, 100));
+        if (payload.isOtp) {
+            return now / 1000 > Number(payload.expiresAt) - OTP_MIN_LIFETIME_SECONDS ? 'too_old' : null;
         }
 
-        throw new Error(`Failed to acquire WhatsApp global lock after ${maxWaitMs}ms`);
+        const createdAt = Number(payload.createdAt) || 0;
+        if (createdAt > 0 && now / 1000 - createdAt > Number(settings.max_age_minutes) * 60) return 'too_old';
+
+        const wib = new Date(now + WIB_OFFSET_MS);
+        const day = wib.getUTCDay();
+        const hour = wib.getUTCHours();
+        if (settings.send_weekdays_only === 'true' && (day === 0 || day === 6)) return 'off_hours';
+        if (hour < Number(settings.send_hour_start) || hour >= Number(settings.send_hour_end)) return 'off_hours';
+
+        return null;
     }
 
-    async releaseGlobalLock(lockId) {
-        try {
-            const currentLockId = await this.redis.get(this.REDIS_LOCK_KEY);
-            if (currentLockId === lockId) {
-                await this.redis.del(this.REDIS_LOCK_KEY);
-                console.log(`[WhatsApp] ✅ Global lock released (lockId: ${lockId})`);
-            } else {
-                console.warn(`[WhatsApp] ⚠️ Lock already released or owned by another process`);
-            }
-        } catch (error) {
-            console.error(`[WhatsApp] Error releasing lock:`, error.message);
-        }
-    }
+    async _engineState(baseUrl, readyWaitMs = this.readyWaitMs) {
+        const portKey = `whatsapp:sender_of:${baseUrl.split(':').pop()}`;
+        const deadline = Date.now() + readyWaitMs;
+        let status = null;
 
-    calculateDelay(customDelay = null) {
-        if (customDelay) {
-            return parseInt(customDelay);
-        }
-
-        const min = this.minDelayMs;
-        const max = this.maxDelayMs;
-        return Math.floor(Math.random() * (max - min + 1)) + min;
-    }
-
-    async sendMessage(payload) {
-        let lockId = null;
-
-        try {
-            lockId = await this.acquireGlobalLock();
-            const result = await this._sendMessageInternal(payload);
-            return result;
-        } finally {
-            if (lockId) {
-                await this.releaseGlobalLock(lockId);
-            }
-        }
-    }
-
-    async _sendMessageInternal(payload) {
-        console.log("Entering _sendMessageInternal");
-        const baseUrl = payload.baseUrl || this.defaultBaseUrl;
-
-        try {
-            await this._checkRateLimit();
-
-            await this.waitUntilReady(baseUrl, 45000, 1500);
-
-            if (!payload.number || !payload.message) {
-                throw new Error('Number and message are required for WhatsApp message');
-            }
-
-            console.log(`[${baseUrl}] Sending message to ${payload.number}...`);
-            let response = await axios.post(`${baseUrl}/send-message`, {
-                number: payload.number,
-                message: payload.message
-            }, {
-                timeout: 30000
-            });
-
-            const sentTime = new Date().toLocaleTimeString();
-            console.log(`[${baseUrl}] ✅ Message sent to ${payload.number} at ${sentTime}`);
-
-            const delayMs = this.calculateDelay(payload.delay || payload.delayMs);
-            console.log(`[${baseUrl}] Waiting ${delayMs}ms before next message...`);
-            await new Promise(resolve => setTimeout(resolve, delayMs));
-
-            if (response.data && response.data.success) {
-                return {
-                    success: true,
-                    messageId: Date.now().toString(),
-                    response: response.data,
-                    baseUrl: baseUrl,
-                    sentAt: sentTime,
-                    delayUsed: delayMs,
-                    method: 'primary'
-                };
-            } else {
-                throw new Error(response.data?.error || 'Failed to send WhatsApp message');
-            }
-        } catch (error) {
-            const status = error.response?.status;
-            if (status === 503) {
-                console.warn(`[${baseUrl}] Not ready (503). Waiting and retrying send to ${payload.number}...`);
-                await this.waitUntilReady(baseUrl, 30000, 1500);
-                try {
-                    const retryResp = await axios.post(`${baseUrl}/send-message`, {
-                        number: payload.number,
-                        message: payload.message
-                    }, { timeout: 30000 });
-                    if (retryResp.data?.success) {
-                        const sentTime = new Date().toLocaleTimeString();
-                        console.log(`[${baseUrl}] ✅ Message sent on retry to ${payload.number} at ${sentTime}`);
-                        return {
-                            success: true,
-                            messageId: Date.now().toString(),
-                            response: retryResp.data,
-                            baseUrl,
-                            sentAt: sentTime,
-                            delayUsed: delayMs,
-                            method: 'primary-retry'
-                        };
-                    }
-                } catch (e2) {
-                    console.warn(`[${baseUrl}] Retry failed for ${payload.number}: ${e2.message}`);
-                }
-            }
-
-            console.error(`[${baseUrl}] WhatsApp message to ${payload.number} failed:`, error.message);
-            console.log(`[BACKUP] Trying Wablas for ${payload.number}`);
-            return await this._sendViaWablas(payload.number, payload.message, false);
-        }
-    }
-
-    async sendGroupMessage(payload) {
-        let lockId = null;
-
-        try {
-            lockId = await this.acquireGlobalLock();
-            const result = await this._sendGroupMessageInternal(payload);
-            return result;
-        } finally {
-            if (lockId) {
-                await this.releaseGlobalLock(lockId);
-            }
-        }
-    }
-
-    async _sendGroupMessageInternal(payload) {
-        const baseUrl = payload.baseUrl || this.defaultBaseUrl;
-
-        try {
-            await this._checkRateLimit();
-
-            await this.waitUntilReady(baseUrl, 45000, 1500);
-
-            if (!payload.groupId || !payload.message) {
-                throw new Error('Group ID and message are required for WhatsApp group message');
-            }
-
-            console.log(`[${baseUrl}] Sending group message to ${payload.groupId}...`);
-            let response = await axios.post(`${baseUrl}/send-group-message`, {
-                groupId: payload.groupId,
-                message: payload.message
-            }, {
-                timeout: 30000
-            });
-
-            const sentTime = new Date().toLocaleTimeString();
-            console.log(`[${baseUrl}] ✅ Group message sent to ${payload.groupId} at ${sentTime}`);
-
-            const delayMs = this.calculateDelay(payload.delay || payload.delayMs);
-            console.log(`[${baseUrl}] Waiting ${delayMs}ms before next message...`);
-            await new Promise(resolve => setTimeout(resolve, delayMs));
-
-            if (response.data && response.data.success) {
-                return {
-                    success: true,
-                    messageId: Date.now().toString(),
-                    response: response.data,
-                    baseUrl: baseUrl,
-                    sentAt: sentTime,
-                    delayUsed: delayMs,
-                    method: 'primary'
-                };
-            } else {
-                throw new Error(response.data?.error || 'Failed to send WhatsApp group message');
-            }
-        } catch (error) {
-            const status = error.response?.status;
-            if (status === 503) {
-                console.warn(`[${baseUrl}] Not ready (503). Waiting and retrying group send to ${payload.groupId}...`);
-                await this.waitUntilReady(baseUrl, 30000, 1500);
-                try {
-                    const retryResp = await axios.post(`${baseUrl}/send-group-message`, {
-                        groupId: payload.groupId,
-                        message: payload.message
-                    }, { timeout: 30000 });
-                    if (retryResp.data?.success) {
-                        const sentTime = new Date().toLocaleTimeString();
-                        console.log(`[${baseUrl}] ✅ Group message sent on retry to ${payload.groupId} at ${sentTime}`);
-                        return {
-                            success: true,
-                            messageId: Date.now().toString(),
-                            response: retryResp.data,
-                            baseUrl,
-                            sentAt: sentTime,
-                            delayUsed: delayMs,
-                            method: 'primary-retry'
-                        };
-                    }
-                } catch (e2) {
-                    console.warn(`[${baseUrl}] Retry failed for group ${payload.groupId}: ${e2.message}`);
-                }
-            }
-
-            console.error(`[${baseUrl}] WhatsApp group message to ${payload.groupId} failed:`, error.message);
-            console.log(`[BACKUP] Trying Wablas for group ${payload.groupId}`);
-            return await this._sendViaWablas(payload.groupId, payload.message, true);
-        }
-    }
-
-    async waitUntilReady(baseUrl, timeoutMs = 30000, intervalMs = 1000) {
-        const start = Date.now();
-        while (Date.now() - start < timeoutMs) {
+        while (true) {
             try {
-                console.log(`[${baseUrl}] Checking status...`);
-                const response = await axios.get(`${baseUrl}/status`, { timeout: 5000, validateStatus: null });
-                if (response.status === 200 && response.data?.ready) {
-                    if (!this.initialized.get(baseUrl)) this.initialized.set(baseUrl, true);
-                    console.log(`[${baseUrl}] Status is ready.`);
-                    return true;
-                }
-                console.log(`[${baseUrl}] Status not ready, status: ${response.status}`);
-            } catch (e) {
-                console.error(`[${baseUrl}] Error in waitUntilReady: ${e.message}`);
+                const response = await axios.get(`${baseUrl}/status`, { timeout: 5000 });
+                status = response.data || {};
+            } catch (error) {
+                status = null;
             }
-            await new Promise(r => setTimeout(r, intervalMs));
+            if (!status || status.ready || status.paused || !status.connecting || Date.now() >= deadline) break;
+            await sleep(1500);
         }
 
-        const resp = await axios.get(`${baseUrl}/status`, { timeout: 5000, validateStatus: null });
-        if (resp.status === 200 && resp.data?.ready) {
-            if (!this.initialized.get(baseUrl)) this.initialized.set(baseUrl, true);
-            return true;
+        if (status?.ready && status.number) {
+            await this.redis.set(portKey, String(status.number));
         }
-        throw new Error(`WhatsApp service not ready at ${baseUrl} after ${timeoutMs}ms`);
+        const sender = status?.number || await this.redis.get(portKey) || `port-${baseUrl.split(':').pop()}`;
+
+        return { ready: status?.ready === true && !status.paused, paused: Boolean(status?.paused), sender: String(sender) };
     }
 
-    async _sendViaWablas(target, message, isGroup = false) {
-        const token = process.env.WABLAS_TOKEN || this.wablasToken;
-        const secret = process.env.WABLAS_SECRET || this.wablasSecret;
-        const baseUrl = process.env.WABLAS_BASE_URL || this.wablasBaseUrl || 'https://bdg.wablas.com/api';
+    async _consentIsGone(payload, target, engine) {
+        if (!payload.sender) return false;
+        if (engine.ready && String(payload.sender) !== engine.sender) return true;
+
+        const stoppedAt = Number(await this.redis.get(`whatsapp:stopped:${payload.sender}:${target}`)) || 0;
+        return stoppedAt > 0 && (Number(payload.createdAt) || 0) <= stoppedAt;
+    }
+
+    async _reserve(sender, target, message, settings, isGroup, isOtp = false) {
+        const now = Date.now();
+        const today = new Date(now + WIB_OFFSET_MS).toISOString().slice(0, 10);
+        const dayStart = Math.floor((now + WIB_OFFSET_MS) / DAY_MS) * DAY_MS - WIB_OFFSET_MS;
+        const min = Number(settings.delay_min_seconds) * 1000;
+        const max = Math.max(min, Number(settings.delay_max_seconds) * 1000);
+        const delay = Math.floor(min + Math.random() * (max - min));
+        const otpMin = Number(settings.otp_delay_min_seconds) * 1000;
+        const otpMax = Math.max(otpMin, Number(settings.otp_delay_max_seconds) * 1000);
+        const otpDelay = Math.floor(otpMin + Math.random() * (otpMax - otpMin));
+        const body = String(message).replace(/\s*_Ref:\s*#[a-zA-Z0-9]+_\s*$/i, '');
+        const hash = crypto.createHash('sha1').update(`${target}|${body}`).digest('hex');
+
+        const [result, waitMs] = await this.redis.eval(
+            RESERVE_LUA, 6,
+            `whatsapp:sent:${sender}`, `whatsapp:next_at:${sender}`, `whatsapp:recipient:${target}:${today}`, `whatsapp:dedupe:${hash}`,
+            `whatsapp:otp_next_at:${sender}`, `whatsapp:otp_count:${target}`,
+            now, delay, settings.limit_30_minutes, settings.limit_5_hours, settings.limit_per_day, dayStart,
+            isGroup ? 0 : settings.limit_per_recipient_day, `${now}-${crypto.randomBytes(4).toString('hex')}`,
+            isOtp ? 1 : 0, otpDelay, settings.limit_otp_per_hour
+        );
+
+        return { result, waitMs: Number(waitMs) };
+    }
+
+    async _sendViaEngine(payload, target, isGroup, baseUrl, engine, settings) {
+        const failKey = `whatsapp:failures:${engine.sender}`;
+        const base = { method: 'engine', sender: engine.sender };
+
+        try {
+            const response = isGroup
+                ? await axios.post(`${baseUrl}/send-group-message`, { groupId: target, message: payload.message }, { timeout: 90000 })
+                : await axios.post(`${baseUrl}/send-message`, { number: target, message: payload.message, waId: payload.waId || undefined }, { timeout: 90000 });
+
+            if (!response.data?.success) throw new Error(response.data?.error || 'Engine did not confirm the message');
+
+            await this.redis.del(failKey);
+            return { ...base, status: 'sent', waId: response.data.waId || null, messageId: response.data.messageId || null };
+        } catch (error) {
+            const code = error.response?.data?.code;
+            const detail = error.response?.data?.error || error.message;
+
+            if (code === 'NUMBER_NOT_REGISTERED') {
+                return { ...base, status: 'skipped', reason: 'unregistered' };
+            }
+
+            const notSent = ['PAUSED', 'NOT_READY'].includes(code) || error.code === 'ECONNREFUSED';
+            if (!notSent) {
+                await this._countFailure(failKey, baseUrl);
+            }
+            if (isGroup && (notSent || code === 'CHECK_FAILED') && settings.wablas_fallback_enabled === 'true') {
+                return this._sendViaWablas(target, payload.message, isGroup);
+            }
+
+            return { ...base, status: 'failed', reason: notSent ? 'engine_offline' : 'send_failed', detail };
+        }
+    }
+
+    async _countFailure(failKey, baseUrl) {
+        const failures = await this.redis.incr(failKey);
+        await this.redis.expire(failKey, 86400);
+        if (failures < FAILURES_BEFORE_PAUSE) return;
+
+        try {
+            await axios.post(`${baseUrl}/pause`, { reason: 'send_failures' }, { timeout: 15000 });
+            await this.redis.del(failKey);
+            console.error(`[WhatsApp] Engine paused after ${failures} failed sends in a row`);
+        } catch (error) {
+            console.error('[WhatsApp] Engine could not be paused:', error.message);
+        }
+    }
+
+    async _sendViaWablas(target, message, isGroup) {
+        const token = process.env.WABLAS_TOKEN || '';
+        const secret = process.env.WABLAS_SECRET || '';
+        const baseUrl = (process.env.WABLAS_BASE_URL || 'https://bdg.wablas.com/api').replace(/\/v2\/?$/, '').replace(/\/$/, '');
+        const base = { method: 'wablas', sender: 'wablas' };
 
         if (!token || !secret) {
-            throw new Error('Wablas credentials not configured');
+            return { ...base, status: 'failed', reason: 'wablas_failed', detail: 'Wablas credentials not configured' };
         }
 
         try {
-            let response;
-            const sentTime = new Date().toLocaleTimeString();
-
-            const cleanBaseUrl = baseUrl.replace(/\/v2\/?$/, '').replace(/\/$/, '');
-            const v2Url = `${cleanBaseUrl}/v2/send-message`;
-            const authHeader = secret ? `${token}.${secret}` : token;
-
-            const payload = {
-                data: [
-                    {
-                        phone: target,
-                        message: message,
-                        isGroup: isGroup ? 'true' : 'false'
-                    }
-                ]
-            };
-
-            response = await axios.post(v2Url, payload, {
+            const response = await axios.post(`${baseUrl}/v2/send-message`, {
+                data: [{ phone: target, message, isGroup: isGroup ? 'true' : 'false' }]
+            }, {
                 timeout: 30000,
-                headers: {
-                    'Authorization': authHeader,
-                    'Content-Type': 'application/json'
-                }
+                headers: { Authorization: `${token}.${secret}`, 'Content-Type': 'application/json' }
             });
+            if (response.data?.status === false) throw new Error(response.data.message || 'Wablas refused the message');
 
-            if (response.status === 200) {
-                console.log(`[WABLAS] ✅ ${isGroup ? 'Group message' : 'Message'} sent to ${target} at ${sentTime}`);
-                return {
-                    success: true,
-                    messageId: Date.now().toString(),
-                    response: response.data,
-                    baseUrl: 'wablas-backup',
-                    sentAt: sentTime,
-                    method: 'backup',
-                    service: 'wablas'
-                };
-            } else {
-                throw new Error(`Wablas returned status: ${response.status}`);
-            }
+            return { ...base, status: 'sent' };
         } catch (error) {
-            console.error(`[WABLAS] Failed to send ${isGroup ? 'group message' : 'message'} to ${target}:`, error.message);
-            throw new Error(`Both primary and backup services failed: ${error.message}`);
+            return { ...base, status: 'failed', reason: 'wablas_failed', detail: error.response?.data?.message || error.message };
         }
     }
 
-    async checkServiceHealth(baseUrl = null) {
-        const targetUrl = baseUrl || this.defaultBaseUrl;
+    async _requestEmailCopy(payload) {
+        if (!payload.onFailure) return;
         try {
-            const response = await axios.get(`${targetUrl}/ping`, {
-                timeout: 5000
-            });
-
-            return response.data && response.data.whatsapp_ready;
+            await axios.post(`${this.queueUrl}/api/jobs`, payload.onFailure, { timeout: 10000 });
         } catch (error) {
-            console.error(`[${targetUrl}] WhatsApp health check failed:`, error.message);
-            return false;
+            console.error('[WhatsApp] E-mail copy could not be requested:', error.message);
         }
     }
 
-    async getServiceStatus() {
-        const primaryHealth = await this.checkServiceHealth();
-        const wablasConfigured = !!(this.wablasToken && this.wablasSecret);
-
-        return {
-            primary: {
-                healthy: primaryHealth,
-                url: this.defaultBaseUrl
-            },
-            backup: {
-                configured: wablasConfigured,
-                service: 'wablas'
-            }
-        };
-    }
-
-    async resetGlobalLock() {
+    async _report(payload, target, baseUrl, outcome) {
         try {
-            await this.redis.del(this.REDIS_LOCK_KEY);
-            console.log('[WhatsApp] Global lock forcefully reset');
-            return true;
+            await this.redis.lpush(RESULT_KEY, JSON.stringify({
+                ...outcome,
+                reference: payload.reference || null,
+                target,
+                usedStoredId: Boolean(payload.waId),
+                port: Number(baseUrl.split(':').pop()) || null,
+                message: payload.message,
+                at: Math.floor(Date.now() / 1000),
+            }));
+            await this.redis.expire(RESULT_KEY, RESULT_TTL_SECONDS);
         } catch (error) {
-            console.error('[WhatsApp] Error resetting global lock:', error.message);
-            return false;
-        }
-    }
-
-    async getQueueStatus() {
-        try {
-            const lockId = await this.redis.get(this.REDIS_LOCK_KEY);
-            const ttl = await this.redis.pttl(this.REDIS_LOCK_KEY);
-
-            return {
-                isLocked: !!lockId,
-                lockId: lockId,
-                lockExpiresInMs: ttl > 0 ? ttl : null,
-                redisConnected: this.redis.status === 'ready'
-            };
-        } catch (error) {
-            console.error('[WhatsApp] Error getting queue status:', error.message);
-            return {
-                isLocked: false,
-                lockId: null,
-                lockExpiresInMs: null,
-                redisConnected: false,
-                error: error.message
-            };
+            console.error('[WhatsApp] Result could not be stored:', error.message);
         }
     }
 }

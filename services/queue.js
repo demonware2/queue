@@ -50,11 +50,17 @@ class QueueService {
   }
 
   async addJob(jobId, type, payload) {
-    await this.redis.lpush(`jobs:${type}`, JSON.stringify({
+    const jobData = JSON.stringify({
       id: jobId,
       type,
       payload
-    }));
+    });
+
+    if (payload?.queuePriority === 'high') {
+      await this.redis.rpush(`jobs:${type}`, jobData);
+    } else {
+      await this.redis.lpush(`jobs:${type}`, jobData);
+    }
     
     await this.publisher.publish('job:new', JSON.stringify({ type }));
     
