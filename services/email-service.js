@@ -10,6 +10,34 @@ function isPermanentRecipientError(error) {
   return !/\b5\.[47]\.\d|limit|quota|relay|too many/i.test(error.response || error.message || '');
 }
 
+const HOLD_RETRY_MS = 5 * 60 * 1000;
+const URGENT_RETRY_MS = 60 * 1000;
+
+async function classifyFailure(error, transporter) {
+  const code = Number(error.responseCode) || 0;
+  const answer = String(error.response || error.message || '');
+  const isServerLimit = /\b5\.[47]\.\d|limit|quota|relay|too many/i.test(answer);
+
+  if (error.code === 'EAUTH' || (code && error.command === 'MAIL FROM')) return { reason: 'mail_server_refused', shared: true };
+  if (isPermanentRecipientError(error) || (error.code === 'EENVELOPE' && !code)) return { reason: 'recipient_refused', needsAction: true };
+  if (error.code === 'EMESSAGE' && (!code || code >= 500) && !isServerLimit) return { reason: 'content_refused', needsAction: true };
+  if (code) return { reason: 'mail_server_refused' };
+  if (!['ECONNECTION', 'ECONNREFUSED', 'ECONNRESET', 'EPIPE', 'ETIMEDOUT', 'ESOCKET', 'EDNS', 'ETLS'].includes(error.code)) {
+    return { reason: 'send_error' };
+  }
+
+  if (error.message === 'Timeout' || /closed unexpectedly|ECONNRESET|EPIPE/i.test(`${error.message} ${error.code}`)) {
+    // The connection broke without an answer. If the server cannot be used at all, the message never got in.
+    try {
+      await transporter.verify();
+      return { reason: 'delivery_uncertain', needsAction: true };
+    } catch (verifyError) {
+      return { reason: 'mail_server_down', shared: true };
+    }
+  }
+  return { reason: 'mail_server_down', shared: true };
+}
+
 class EmailService {
   constructor() {
     this.modules = new Map();
@@ -206,7 +234,18 @@ class EmailService {
     }
   }
 
-  async sendEmail(emailOptions) {
+  _hold(error, emailOptions, state, { shared = false, ...failure }) {
+    const isUrgent = emailOptions.queuePriority === 'high' || Boolean(emailOptions.expiresAt);
+    const until = Date.now() + (isUrgent ? URGENT_RETRY_MS : HOLD_RETRY_MS);
+    if (state && shared && !isUrgent) {
+      state.holdUntil = until;
+      state.holdReason = failure.reason;
+    }
+    error.hold = { ...failure, detail: error.message, until: Math.ceil(until / 1000) };
+    return error;
+  }
+
+  async sendEmail(emailOptions, context = {}) {
     const targetModule = emailOptions.module || 'Global';
 
     if (emailOptions.expiresAt && Date.now() / 1000 >= emailOptions.expiresAt) {
@@ -221,11 +260,17 @@ class EmailService {
 
     if (!this.modules.has(targetModule)) {
       const error = new Error(`Failed to initialize email service for module '${targetModule}'`);
-      await this.logEmailAttempt(emailOptions, null, error, targetModule, false);
-      throw error;
+      if (context.heldReason !== 'mail_settings_missing') await this.logEmailAttempt(emailOptions, null, error, targetModule, false);
+      throw this._hold(error, emailOptions, null, { reason: 'mail_settings_missing' });
     }
 
     const state = this.modules.get(targetModule);
+    const isUrgent = emailOptions.queuePriority === 'high' || Boolean(emailOptions.expiresAt);
+    if (!isUrgent && state.holdUntil > Date.now()) {
+      const error = new Error(`E-mail waits: ${state.holdReason}`);
+      error.hold = { reason: state.holdReason, until: Math.ceil(state.holdUntil / 1000) };
+      throw error;
+    }
     if (state.mainStatus === 'down' && state.backupTransporter && state.serviceConfig.fail_over) {
       state.useBackup = true;
     }
@@ -238,15 +283,24 @@ class EmailService {
 
     if (!transporter) {
       const error = new Error(`No email service available for module '${moduleForLog}'`);
-      this.logEmailAttempt(emailOptions, null, error, moduleForLog, false);
-      throw error;
+      if (context.heldReason !== 'mail_settings_missing') this.logEmailAttempt(emailOptions, null, error, moduleForLog, false);
+      throw this._hold(error, emailOptions, state, { reason: 'mail_settings_missing' });
     }
 
+    if (context.markSending) {
+      try {
+        await context.markSending();
+      } catch (markError) {
+        throw this._hold(markError, emailOptions, state, { reason: 'interrupted' });
+      }
+    }
+
+    let usedTransporter = null;
     try {
       if (!emailOptions.from) {
         if (!config || !config.from_email || !config.from_name) {
           const cfgErr = new Error(`Sender identity misconfigured for module '${moduleForLog}': missing from_name/from_email`);
-          this.logEmailAttempt(emailOptions, null, cfgErr, moduleForLog, state.useBackup);
+          if (!context.heldReason) this.logEmailAttempt(emailOptions, null, cfgErr, moduleForLog, state.useBackup);
           throw cfgErr;
         }
         emailOptions.from = `"${config.from_name}" <${config.from_email}>`;
@@ -263,6 +317,7 @@ class EmailService {
       const { module, text, queuePriority, expiresAt, ...emailToSend } = emailOptions;
 
       try {
+        usedTransporter = transporter;
         result = await transporter.sendMail(emailToSend);
         if (!state.useBackup && state.mainStatus !== 'up') {
           state.mainStatus = 'up';
@@ -284,8 +339,9 @@ class EmailService {
           state.mainStatus = 'down';
           state.lastStatusChangeAt = new Date();
 
-          this.logEmailAttempt(emailOptions, null, sendError, moduleForLog, false);
+          if (!context.heldReason) this.logEmailAttempt(emailOptions, null, sendError, moduleForLog, false);
 
+          usedTransporter = state.backupTransporter;
           result = await state.backupTransporter.sendMail(emailToSend);
           this.logEmailAttempt(emailOptions, result, null, moduleForLog, true);
 
@@ -315,15 +371,18 @@ class EmailService {
           };
         }
 
-        this.logEmailAttempt(emailOptions, null, sendError, moduleForLog, state.useBackup);
+        if (!context.heldReason) this.logEmailAttempt(emailOptions, null, sendError, moduleForLog, state.useBackup);
         throw sendError;
       }
     } catch (error) {
-      if (isPermanentRecipientError(error)) {
-        error.permanent = true;
+      const failure = usedTransporter ? await classifyFailure(error, usedTransporter) : { reason: 'mail_settings_missing' };
+      if (!failure.needsAction && state.useBackup && state.mainTransporter) {
+        state.useBackup = false;
+        state.mainStatus = 'unknown';
       }
+      this._hold(error, emailOptions, state, failure);
       console.error(`Failed to send email for module '${moduleForLog}':`, error);
-      if (!result) {
+      if (!result && failure.reason !== context.heldReason) {
         this.logEmailAttempt(emailOptions, null, error, moduleForLog, false);
       }
       throw error;

@@ -43,6 +43,12 @@ async function initDatabase() {
             FOREIGN KEY (worker_id) REFERENCES workers (id)
         );
 
+        CREATE TABLE IF NOT EXISTS settings (
+            setting_key TEXT PRIMARY KEY,
+            setting_value TEXT NOT NULL,
+            updated_at DATETIME DEFAULT (datetime('now', 'localtime'))
+        );
+
         CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs (status);
         CREATE INDEX IF NOT EXISTS idx_jobs_type ON jobs (type);
         CREATE INDEX IF NOT EXISTS idx_workers_type ON workers (type);
@@ -68,7 +74,11 @@ async function initDatabase() {
         if (!colNames.includes('retry_count')) {
             await db.exec(`ALTER TABLE jobs ADD COLUMN retry_count INTEGER DEFAULT 5`);
         }
+        if (!colNames.includes('idempotency_key')) {
+            await db.exec(`ALTER TABLE jobs ADD COLUMN idempotency_key TEXT`);
+        }
 
+        await db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_idempotency_key ON jobs (idempotency_key)`);
         await db.exec(`CREATE INDEX IF NOT EXISTS idx_jobs_next_attempt ON jobs (next_attempt_at)`);
         await db.exec(`CREATE INDEX IF NOT EXISTS idx_jobs_retry_sync ON jobs (status, is_retry_enabled, next_attempt_at)`);
     } catch (e) {

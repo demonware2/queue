@@ -1,4 +1,5 @@
 const config = require('../config');
+const Job = require('../models/job');
 
 const MAX_TIMEOUT_HOURS = 48;
 
@@ -32,6 +33,30 @@ async function scheduleRetry(jobModel, queueService, jobId) {
     }
 }
 
+async function getHoldDays(jobModel) {
+    const days = Number(await jobModel.getSetting(config.hold.daysSetting));
+    return days > 0 ? days : config.hold.defaultDays;
+}
+
+async function holdInterruptedMessage(jobModel, queueService, job) {
+    if (!config.hold.types.includes(job.type)) return false;
+
+    let payload;
+    try {
+        payload = JSON.parse(job.payload);
+    } catch (e) {
+        return false;
+    }
+    if (payload.expiresAt) return false;
+
+    const note = Job.noteOf(job);
+    const interruptions = (Number(note.interruptions) || 0) + 1;
+    const needsAction = note.sending === true || interruptions >= config.hold.maxInterruptions;
+    const status = await jobModel.hold(job.id, { until: 0, reason: 'interrupted', needsAction, interruptions }, await getHoldDays(jobModel));
+    if (status) console.log(`Recovery: interrupted message ${job.id} (${job.type}) is now ${status}`);
+    return status !== null;
+}
+
 async function recoverInterruptedJobs(jobModel, queueService) {
     const maxAgeSeconds = config.recovery.requeueMaxAgeHours * 3600;
 
@@ -42,6 +67,8 @@ async function recoverInterruptedJobs(jobModel, queueService) {
             && job.idle_seconds <= maxAgeSeconds;
 
         try {
+            if (await holdInterruptedMessage(jobModel, queueService, job)) continue;
+
             if (canRequeue && await jobModel.requeueIfProcessing(job.id, 'requeued after queue server restart')) {
                 await queueService.addJob(job.id, job.type, JSON.parse(job.payload));
                 console.log(`Recovery: requeued interrupted job ${job.id} (${job.type})`);
@@ -72,6 +99,8 @@ async function reapStaleJobs(jobModel, queueService, workerManager) {
             : `Recovered: job exceeded the ${timeoutHours}h time limit`;
 
         try {
+            if (workerGone && await holdInterruptedMessage(jobModel, queueService, job)) continue;
+
             if (!await jobModel.failIfProcessing(job.id, reason, true)) {
                 continue;
             }
@@ -88,4 +117,4 @@ async function reapStaleJobs(jobModel, queueService, workerManager) {
     }
 }
 
-module.exports = { normalizeRecoveryOptions, scheduleRetry, recoverInterruptedJobs, reapStaleJobs };
+module.exports = { getHoldDays, normalizeRecoveryOptions, scheduleRetry, recoverInterruptedJobs, reapStaleJobs };

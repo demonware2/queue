@@ -195,6 +195,56 @@ const API_ENDPOINTS = {
     [config.jobTypes.NOTIFICATION]: 'http://localhost/ci4/api/notification',
 };
 
+async function holdJob(job, hold) {
+    const response = await untilStored(job, () => axios.post(`http://localhost:${config.server.port}/api/jobs/${job.id}/hold`, hold, { timeout: 10000 }));
+    if (!response) return null;
+
+    logger.info(`Worker ${workerId}: job ${job.id} is ${response.data.status || 'no longer running'} (${hold.reason})`);
+    return response.data.status;
+}
+
+async function untilStored(job, request) {
+    let delayMs = 5000;
+    while (keepRunning) {
+        try {
+            return await request();
+        } catch (error) {
+            logger.warn(`Worker ${workerId}: outcome of job ${job.id} could not be stored yet: ${error.message}`);
+            await new Promise(r => setTimeout(r, delayMs));
+            delayMs = Math.min(delayMs * 2, 60000);
+        }
+    }
+    return null;
+}
+
+const serverPid = process.ppid;
+function exitIfServerGone() {
+    if (process.ppid === serverPid) return;
+    logger.warn(`Worker ${workerId}: queue server ${serverPid} is gone, stopping`);
+    process.exit(1);
+}
+
+if ([...config.hold.types, config.jobTypes.WHATSAPP_OTP].includes(workerType)) {
+    setInterval(exitIfServerGone, 2000);
+}
+
+function messageContext(job) {
+    let note = {};
+    try {
+        note = JSON.parse(job.result) || {};
+    } catch (e) {
+        note = {};
+    }
+
+    return {
+        heldReason: note.reason || null,
+        markSending: () => {
+            exitIfServerGone();
+            return axios.post(`http://localhost:${config.server.port}/api/jobs/${job.id}/sending`, {}, { timeout: 10000 });
+        },
+    };
+}
+
 async function processJob(job, preclaimed = false) {
     const recovery = (job.payload && job.payload._recovery) || {};
     if (job.payload && job.payload._recovery !== undefined) {
@@ -321,7 +371,7 @@ async function processJob(job, preclaimed = false) {
                 throw new Error('Email payload must include "to", "subject", and "html" fields');
             }
 
-            result = await emailService.sendEmail(job.payload);
+            result = await emailService.sendEmail(job.payload, messageContext(job));
         } else if ([config.jobTypes.WHATSAPP, config.jobTypes.WHATSAPP_OTP].includes(job.type) && whatsAppService) {
             if (!job.payload.message) {
                 throw new Error('Message is required for WhatsApp');
@@ -329,10 +379,10 @@ async function processJob(job, preclaimed = false) {
 
             if (job.payload.groupId) {
                 logger.info(`Starting WhatsApp group message to group ${job.payload.groupId}`);
-                result = await whatsAppService.sendGroupMessage(job.payload);
+                result = await whatsAppService.sendGroupMessage(job.payload, messageContext(job));
             } else if (job.payload.number) {
                 logger.info(`Starting WhatsApp message to number ${job.payload.number}`);
-                result = await whatsAppService.sendMessage(job.payload);
+                result = await whatsAppService.sendMessage(job.payload, messageContext(job));
             } else {
                 throw new Error('Either number or groupId must be provided for WhatsApp message');
             }
@@ -413,10 +463,12 @@ async function processJob(job, preclaimed = false) {
 
         logger.debug(`About to mark job ${job.id} as completed`);
         try {
-            await axios.patch(`http://localhost:${config.server.port}/api/jobs/${job.id}`, {
+            const complete = () => axios.patch(`http://localhost:${config.server.port}/api/jobs/${job.id}`, {
                 status: 'completed',
                 result: result
             });
+            const isMessage = [...config.hold.types, config.jobTypes.WHATSAPP_OTP].includes(job.type);
+            await (isMessage ? untilStored(job, complete) : complete());
             logger.debug(`Job ${job.id} marked as completed`);
         } catch (completeError) {
             logger.warn(`Error marking job as completed: ${completeError.message}`);
@@ -458,6 +510,12 @@ async function processJob(job, preclaimed = false) {
             logger.warn(`Error marking worker as idle after failure: ${idleError.message}`);
         }
 
+        if (error.hold) {
+            const status = await holdJob(job, error.hold);
+            if (status === 'needs_action' && typeof error.onNeedsAction === 'function') await error.onNeedsAction();
+            return;
+        }
+
         try {
             await axios.patch(`http://localhost:${config.server.port}/api/jobs/${job.id}`,
                 {
@@ -487,9 +545,11 @@ async function processJob(job, preclaimed = false) {
 async function brpopLoop() {
     const queueKey = `jobs:${workerType}`;
     let lastLoopErrorAt = 0;
+    let hasWaitingMessages = false;
     while (keepRunning) {
         try {
-            const res = await redis.brpop(queueKey, 5);
+            const newJob = hasWaitingMessages ? await redis.rpop(queueKey) : null;
+            const res = hasWaitingMessages ? newJob && [queueKey, newJob] : await redis.brpop(queueKey, 5);
             if (res && res.length === 2) {
                 const jobData = res[1];
                 let job;
@@ -522,9 +582,11 @@ async function brpopLoop() {
                 continue;
             }
 
+            hasWaitingMessages = false;
             try {
                 const response = await axios.get(`http://localhost:${config.server.port}/api/jobs/next/${workerType}`);
                 if (response.data && response.data.job) {
+                    hasWaitingMessages = config.hold.types.includes(workerType);
                     await processJob(response.data.job);
                 }
             } catch (apiErr) {

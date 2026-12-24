@@ -41,6 +41,13 @@ const config = {
     orphanGraceMinutes: 5,
     reaperIntervalMinutes: 5,
   },
+  hold: {
+    types: ['email', 'whatsapp'],
+    defaultDays: 7,
+    daysSetting: 'hold_days',
+    noticeCommand: 'queue:notify-needs-action',
+    maxInterruptions: 3,
+  },
   retry: {
     maxCount: 10,
     minDelayMinutes: 1,

@@ -6,7 +6,7 @@ const Worker = require('./models/worker');
 const QueueService = require('./services/queue');
 const WorkerManager = require('./services/worker-manager');
 const config = require('./config');
-const { normalizeRecoveryOptions, scheduleRetry, recoverInterruptedJobs, reapStaleJobs } = require('./services/job-recovery');
+const { getHoldDays, normalizeRecoveryOptions, scheduleRetry, recoverInterruptedJobs, reapStaleJobs } = require('./services/job-recovery');
 
 async function startServer() {
     const db = await initDatabase();
@@ -204,9 +204,16 @@ async function startServer() {
                 jobPayload._recovery = recoveryOptions;
             }
 
-            const jobId = await jobModel.create(type, jobPayload, { ...retryOptions, notBefore: isDeferred ? notBefore : null });
+            const createOptions = { ...retryOptions, notBefore: isDeferred ? notBefore : null };
+            const { idempotencyKey } = req.body;
+            const { id: jobId, isNew } = idempotencyKey
+                ? await jobModel.createOnce(String(idempotencyKey), type, jobPayload, createOptions)
+                : { id: await jobModel.create(type, jobPayload, createOptions), isNew: true };
+            if (!isNew) {
+                console.log(`Job ${jobId} already exists for this request, not created again`);
+                return res.status(201).json({ jobId });
+            }
 
-            // A deferred job stays in the database; an idle worker takes it through getNextPending() once it is due.
             if (!isDeferred) {
                 await queueService.addJob(jobId, type, jobPayload);
             }
@@ -269,6 +276,32 @@ async function startServer() {
             res.json({ claimed });
         } catch (error) {
             console.error('Error claiming job:', error);
+            res.status(500).json({ error: error.message });
+        }
+    });
+
+    app.post('/api/jobs/:id/hold', async (req, res) => {
+        try {
+            const { until, reason, detail, needsAction } = req.body;
+            const status = await jobModel.hold(req.params.id, {
+                until,
+                reason: reason || 'unavailable',
+                detail: detail || null,
+                needsAction: needsAction === true,
+            }, await getHoldDays(jobModel));
+            res.json({ status });
+        } catch (error) {
+            console.error('Error holding job:', error);
+            res.status(500).json({ error: error.message });
+        }
+    });
+
+    app.post('/api/jobs/:id/sending', async (req, res) => {
+        try {
+            await jobModel.markSending(req.params.id);
+            res.json({ success: true });
+        } catch (error) {
+            console.error('Error marking job as sending:', error);
             res.status(500).json({ error: error.message });
         }
     });

@@ -6,7 +6,6 @@ const config = require('../config');
 
 dotenv.config();
 
-// Published by App\Services\Whatsapp\WhatsappSettings in SIROUM, which owns and validates these rules.
 const SETTINGS_KEY = 'whatsapp:sending_rules';
 const RESULT_KEY = 'delayed_log:whatsapp_result';
 const RESULT_TTL_SECONDS = 7 * 86400;
@@ -17,10 +16,13 @@ const READY_WAIT_MS = 45000;
 const OTP_READY_WAIT_MS = 10000;
 const OTP_MIN_LIFETIME_SECONDS = 60;
 const POLL_MS = 15000;
+const HOLD_RETRY_MS = 5 * 60 * 1000;
+const HOLD_MAX_MS = 30 * 60 * 1000;
 const RESERVE_LUA = `
 local now = tonumber(ARGV[1])
 local isOtp = ARGV[9] == '1'
-if redis.call('EXISTS', KEYS[4]) == 1 then return {'duplicate', 0} end
+local sameText = redis.call('GET', KEYS[4])
+if sameText and sameText ~= ARGV[12] then return {'duplicate', 0} end
 redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - 86400000)
 if not isOtp and redis.call('ZCOUNT', KEYS[1], now - 1800000, '+inf') >= tonumber(ARGV[3]) then return {'limit_30_minutes', 0} end
 if not isOtp and redis.call('ZCOUNT', KEYS[1], now - 18000000, '+inf') >= tonumber(ARGV[4]) then return {'limit_5_hours', 0} end
@@ -43,7 +45,7 @@ else
 end
 redis.call('SET', KEYS[2], now + wait, 'PX', wait + 1000)
 redis.call('SET', KEYS[5], now + otpDelay, 'PX', otpDelay + 1000)
-redis.call('SET', KEYS[4], '1', 'PX', 600000)
+redis.call('SET', KEYS[4], ARGV[12], 'PX', 600000)
 return {'ok', 0}
 `;
 
@@ -58,19 +60,23 @@ class WhatsAppService {
         this.readyWaitMs = READY_WAIT_MS;
     }
 
-    sendMessage(payload) {
+    sendMessage(payload, context = {}) {
         if (!payload.number) throw new Error('Number is required for WhatsApp message');
-        return this._run(payload, String(payload.number), false);
+        return this._run(payload, String(payload.number), false, context);
     }
 
-    sendGroupMessage(payload) {
+    sendGroupMessage(payload, context = {}) {
         if (!payload.groupId) throw new Error('Group ID is required for WhatsApp group message');
-        return this._run(payload, String(payload.groupId), true);
+        return this._run(payload, String(payload.groupId), true, context);
     }
 
-    async _run(payload, target, isGroup) {
+    async _run(payload, target, isGroup, context) {
         const baseUrl = payload.baseUrl || this.defaultBaseUrl;
-        const outcome = await this._attempt(payload, target, isGroup, baseUrl);
+        const outcome = await this._attempt(payload, target, isGroup, baseUrl, context);
+
+        if (outcome.status === 'waiting') {
+            await this._throwHeld(payload, target, baseUrl, outcome, context);
+        }
 
         await this._report(payload, target, baseUrl, outcome);
         if (payload.isOtp && outcome.status !== 'sent') {
@@ -81,51 +87,113 @@ class WhatsAppService {
         if (outcome.status === 'failed') {
             const error = new Error(`WhatsApp failed: ${outcome.reason}${outcome.detail ? ` - ${outcome.detail}` : ''}`);
             error.permanent = true;
+            if (!payload.isOtp) error.hold = { reason: outcome.reason, detail: outcome.detail, needsAction: true };
             throw error;
         }
 
         return { success: outcome.status === 'sent', ...outcome };
     }
 
-    // Rules are read again on every turn, so turning sending off also stops messages that are already waiting.
-    async _attempt(payload, target, isGroup, baseUrl) {
+    async _attempt(payload, target, isGroup, baseUrl, context) {
+        const holdKey = this._holdKey(baseUrl, isGroup);
+        if (!payload.isOtp) {
+            const held = JSON.parse(await this.redis.get(holdKey) || 'null');
+            if (held && held.until > Date.now()) return { status: 'waiting', ...held };
+        }
+
         while (true) {
             let settings;
             try {
                 settings = await this._readSettings();
             } catch (error) {
                 console.error('[WhatsApp] Settings could not be read:', error.message);
-                return { status: 'skipped', reason: 'settings_unavailable' };
+                return this._hold(payload, 'settings_unavailable', holdKey);
             }
 
             const blocked = this._blockedBySettings(settings, payload);
-            if (blocked) return { status: 'skipped', reason: blocked };
+            if (blocked) return this._hold(payload, blocked, holdKey, blocked === 'off_hours' ? this._nextHour() : undefined);
 
             const engine = await this._engineState(baseUrl, payload.isOtp ? OTP_READY_WAIT_MS : this.readyWaitMs);
             const useWablas = !engine.ready;
             if (!isGroup && await this._consentIsGone(payload, target, engine)) {
                 return { status: 'skipped', reason: 'no_consent' };
             }
-            if (useWablas && !isGroup) {
-                return { status: 'skipped', reason: engine.paused ? 'paused' : 'engine_offline' };
-            }
-            if (useWablas && settings.wablas_fallback_enabled !== 'true') {
-                return { status: 'skipped', reason: engine.paused ? 'paused' : 'engine_offline' };
+            const offlineReason = engine.paused ? 'paused' : 'engine_offline';
+            if (useWablas && (!isGroup || settings.wablas_fallback_enabled !== 'true')) {
+                return this._hold(payload, offlineReason, holdKey);
             }
 
-            const reservation = await this._reserve(engine.sender, target, payload.message, settings, isGroup, payload.isOtp === true);
+            const reservation = await this._reserve(engine.sender, target, payload.message, settings, isGroup, payload.isOtp === true, payload.reference);
             if (reservation.result === 'delay') {
                 await sleep(Math.min(reservation.waitMs, this.pollMs));
                 continue;
             }
+            if (reservation.result === 'duplicate') {
+                return { status: 'skipped', reason: 'duplicate' };
+            }
             if (reservation.result !== 'ok') {
-                return { status: 'skipped', reason: reservation.result };
+                const sharedKey = reservation.result === 'limit_recipient' ? null : holdKey;
+                return this._hold(payload, reservation.result, sharedKey, await this._limitFreeAt(reservation.result, engine.sender, settings));
             }
 
-            return useWablas
-                ? this._sendViaWablas(target, payload.message, isGroup)
-                : this._sendViaEngine(payload, target, isGroup, baseUrl, engine, settings);
+            if (context.markSending) {
+                try {
+                    await context.markSending();
+                } catch (error) {
+                    await reservation.release();
+                    return this._hold(payload, 'interrupted', null);
+                }
+            }
+
+            const { notSent, ...outcome } = useWablas
+                ? await this._sendViaWablas(target, payload.message, isGroup)
+                : await this._sendViaEngine(payload, target, isGroup, baseUrl, engine, settings, context);
+            if (!notSent || payload.isOtp) return outcome;
+
+            await reservation.release();
+            return { ...await this._hold(payload, outcome.reason, null), detail: outcome.detail };
         }
+    }
+
+    async _hold(payload, reason, sharedKey, from = Date.now() + HOLD_RETRY_MS) {
+        if (payload.isOtp) return { status: 'skipped', reason };
+
+        const now = Date.now();
+        const until = Math.ceil(Math.min(Math.max(from, now + 1000), now + HOLD_MAX_MS));
+        if (sharedKey) {
+            await this.redis.set(sharedKey, JSON.stringify({ reason, until }), 'PX', until - now)
+                .catch((error) => console.error('[WhatsApp] Shared hold could not be stored:', error.message));
+        }
+        return { status: 'waiting', reason, until };
+    }
+
+    _holdKey(baseUrl, isGroup) {
+        return `whatsapp:hold:${baseUrl.split(':').pop()}:${isGroup ? 'group' : 'user'}`;
+    }
+
+    _nextHour(now = Date.now()) {
+        return (Math.floor(now / 3600000) + 1) * 3600000 + 1000;
+    }
+
+    async _limitFreeAt(reason, sender, settings, now = Date.now()) {
+        const windows = { limit_30_minutes: 30 * 60 * 1000, limit_5_hours: 5 * 3600 * 1000 };
+        if (!windows[reason]) return this._nextHour(now);
+
+        const rows = await this.redis.zrangebyscore(`whatsapp:sent:${sender}`, now - windows[reason], '+inf', 'WITHSCORES');
+        const sentAt = rows.filter((value, index) => index % 2 === 1).map(Number);
+        const oldest = sentAt[Math.max(0, sentAt.length - Number(settings[reason]))] || now;
+        return oldest + windows[reason] + 1000;
+    }
+
+    async _throwHeld(payload, target, baseUrl, { reason, until, detail }, context) {
+        if (reason !== context.heldReason) {
+            await this._report(payload, target, baseUrl, { status: 'queued', reason });
+        }
+
+        const error = new Error(`WhatsApp message waits: ${reason}`);
+        error.hold = { reason, detail, until: Math.ceil(until / 1000) };
+        error.onNeedsAction = () => this._report(payload, target, baseUrl, { status: 'failed', reason: 'held_too_long' });
+        throw error;
     }
 
     async _readSettings() {
@@ -140,9 +208,6 @@ class WhatsAppService {
         if (payload.isOtp) {
             return now / 1000 > Number(payload.expiresAt) - OTP_MIN_LIFETIME_SECONDS ? 'too_old' : null;
         }
-
-        const createdAt = Number(payload.createdAt) || 0;
-        if (createdAt > 0 && now / 1000 - createdAt > Number(settings.max_age_minutes) * 60) return 'too_old';
 
         const wib = new Date(now + WIB_OFFSET_MS);
         const day = wib.getUTCDay();
@@ -185,7 +250,7 @@ class WhatsAppService {
         return stoppedAt > 0 && (Number(payload.createdAt) || 0) <= stoppedAt;
     }
 
-    async _reserve(sender, target, message, settings, isGroup, isOtp = false) {
+    async _reserve(sender, target, message, settings, isGroup, isOtp = false, reference = null) {
         const now = Date.now();
         const today = new Date(now + WIB_OFFSET_MS).toISOString().slice(0, 10);
         const dayStart = Math.floor((now + WIB_OFFSET_MS) / DAY_MS) * DAY_MS - WIB_OFFSET_MS;
@@ -198,19 +263,26 @@ class WhatsAppService {
         const body = String(message).replace(/\s*_Ref:\s*#[a-zA-Z0-9]+_\s*$/i, '');
         const hash = crypto.createHash('sha1').update(`${target}|${body}`).digest('hex');
 
+        const sentKey = `whatsapp:sent:${sender}`;
+        const recipientKey = `whatsapp:recipient:${target}:${today}`;
+        const dedupeKey = `whatsapp:dedupe:${hash}`;
+        const member = `${now}-${crypto.randomBytes(4).toString('hex')}`;
+
         const [result, waitMs] = await this.redis.eval(
             RESERVE_LUA, 6,
-            `whatsapp:sent:${sender}`, `whatsapp:next_at:${sender}`, `whatsapp:recipient:${target}:${today}`, `whatsapp:dedupe:${hash}`,
+            sentKey, `whatsapp:next_at:${sender}`, recipientKey, dedupeKey,
             `whatsapp:otp_next_at:${sender}`, `whatsapp:otp_count:${target}`,
             now, delay, settings.limit_30_minutes, settings.limit_5_hours, settings.limit_per_day, dayStart,
-            isGroup ? 0 : settings.limit_per_recipient_day, `${now}-${crypto.randomBytes(4).toString('hex')}`,
-            isOtp ? 1 : 0, otpDelay, settings.limit_otp_per_hour
+            isGroup ? 0 : settings.limit_per_recipient_day, member,
+            isOtp ? 1 : 0, otpDelay, settings.limit_otp_per_hour, reference || member
         );
 
-        return { result, waitMs: Number(waitMs) };
+        const release = () => this.redis.multi().zrem(sentKey, member).decr(recipientKey).del(dedupeKey).exec();
+
+        return { result, waitMs: Number(waitMs), release };
     }
 
-    async _sendViaEngine(payload, target, isGroup, baseUrl, engine, settings) {
+    async _sendViaEngine(payload, target, isGroup, baseUrl, engine, settings, context = {}) {
         const failKey = `whatsapp:failures:${engine.sender}`;
         const base = { method: 'engine', sender: engine.sender };
 
@@ -232,14 +304,19 @@ class WhatsAppService {
             }
 
             const notSent = ['PAUSED', 'NOT_READY'].includes(code) || error.code === 'ECONNREFUSED';
-            if (!notSent) {
+            const isRepeatedCheck = code === 'CHECK_FAILED' && context.heldReason === 'check_failed';
+            if (!notSent && !isRepeatedCheck) {
                 await this._countFailure(failKey, baseUrl);
             }
             if (isGroup && (notSent || code === 'CHECK_FAILED') && settings.wablas_fallback_enabled === 'true') {
                 return this._sendViaWablas(target, payload.message, isGroup);
             }
 
-            return { ...base, status: 'failed', reason: notSent ? 'engine_offline' : 'send_failed', detail };
+            if (code === 'CHECK_FAILED' && !payload.isOtp) {
+                return { ...base, status: 'failed', reason: 'check_failed', detail, notSent: true };
+            }
+
+            return { ...base, status: 'failed', reason: notSent ? 'engine_offline' : 'send_failed', detail, notSent };
         }
     }
 
@@ -264,7 +341,7 @@ class WhatsAppService {
         const base = { method: 'wablas', sender: 'wablas' };
 
         if (!token || !secret) {
-            return { ...base, status: 'failed', reason: 'wablas_failed', detail: 'Wablas credentials not configured' };
+            return { ...base, status: 'failed', reason: 'wablas_failed', detail: 'Wablas credentials not configured', notSent: true };
         }
 
         try {
@@ -274,11 +351,13 @@ class WhatsAppService {
                 timeout: 30000,
                 headers: { Authorization: `${token}.${secret}`, 'Content-Type': 'application/json' }
             });
-            if (response.data?.status === false) throw new Error(response.data.message || 'Wablas refused the message');
+            if (response.data?.status === false) {
+                return { ...base, status: 'failed', reason: 'wablas_failed', detail: response.data.message || 'Wablas refused the message', notSent: true };
+            }
 
             return { ...base, status: 'sent' };
         } catch (error) {
-            return { ...base, status: 'failed', reason: 'wablas_failed', detail: error.response?.data?.message || error.message };
+            return { ...base, status: 'failed', reason: 'wablas_failed', detail: error.response?.data?.message || error.message, notSent: error.response?.status >= 400 && error.response.status < 500 };
         }
     }
 

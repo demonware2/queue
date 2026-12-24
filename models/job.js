@@ -10,15 +10,29 @@ class Job {
             isRetryEnabled = false,
             retryDelay = 1,
             retryCount = 5,
-            notBefore = null
+            notBefore = null,
+            idempotencyKey = null
         } = options;
 
         const result = await this.db.run(
-            `INSERT INTO jobs (type, payload, status, is_retry_enabled, retry_delay, retry_count, next_attempt_at, created_at, updated_at) 
-             VALUES (?, ?, ?, ?, ?, ?, datetime(?, 'unixepoch', 'localtime'), datetime('now', 'localtime'), datetime('now', 'localtime'))`,
-            [type, JSON.stringify(payload), 'pending', isRetryEnabled, retryDelay, retryCount, notBefore]
+            `INSERT INTO jobs (type, payload, status, is_retry_enabled, retry_delay, retry_count, next_attempt_at, idempotency_key, created_at, updated_at) 
+             VALUES (?, ?, ?, ?, ?, ?, datetime(?, 'unixepoch', 'localtime'), ?, datetime('now', 'localtime'), datetime('now', 'localtime'))
+             ON CONFLICT (idempotency_key) DO NOTHING`,
+            [type, JSON.stringify(payload), 'pending', isRetryEnabled, retryDelay, retryCount, notBefore, idempotencyKey]
         );
+        if (result.changes === 0) return null;
         return result.lastID;
+    }
+
+    async createOnce(key, type, payload, options = {}) {
+        const existing = await this.db.get(`SELECT id FROM jobs WHERE idempotency_key = ?`, [key]);
+        if (existing) return { id: existing.id, isNew: false };
+
+        const id = await this.create(type, payload, { ...options, idempotencyKey: key });
+        if (id !== null) return { id, isNew: true };
+
+        const winner = await this.db.get(`SELECT id FROM jobs WHERE idempotency_key = ?`, [key]);
+        return { id: winner.id, isNew: false };
     }
 
     async getDueForRetry() {
@@ -92,11 +106,71 @@ class Job {
                     ['failed', workerId, serializedResult, id]
                 );
             }
+        } else if (status === 'processing' && serializedResult === null) {
+            await this.db.run(
+                `UPDATE jobs SET status = ?, worker_id = ?, updated_at = datetime('now', 'localtime') WHERE id = ?`,
+                [status, workerId, id]
+            );
         } else {
             await this.db.run(
                 `UPDATE jobs SET status = ?, worker_id = ?, result = ?, updated_at = datetime('now', 'localtime') WHERE id = ?`,
                 [status, workerId, serializedResult, id]
             );
+        }
+    }
+
+    async hold(id, { until, reason, detail = null, needsAction = false, interruptions = undefined }, maxDays) {
+        const job = await this.getById(id);
+        if (!job || job.status !== 'processing') return null;
+
+        const now = Math.floor(Date.now() / 1000);
+        const previous = Job.noteOf(job);
+        const heldSince = Number(previous.heldSince) || now;
+        const expired = !needsAction && now - heldSince >= maxDays * 86400;
+        const status = needsAction || expired ? 'needs_action' : 'pending';
+        const note = { reason, detail, heldSince, expired, interruptions: interruptions ?? previous.interruptions };
+        const nextAttemptAt = status === 'pending' ? Math.max(Math.ceil(Number(until) || 0), now + 1) : null;
+
+        const result = await this.db.run(
+            `UPDATE jobs SET status = ?, worker_id = NULL, result = ?, next_attempt_at = datetime(?, 'unixepoch', 'localtime'),
+                    updated_at = datetime('now', 'localtime')
+             WHERE id = ? AND status = 'processing'`,
+            [status, JSON.stringify(note), nextAttemptAt, id]
+        );
+        if (result.changes === 0) return null;
+        if (status === 'needs_action') await this.requestNotice(now);
+        return status;
+    }
+
+    async requestNotice(now) {
+        const hour = Math.floor(now / 3600);
+        try {
+            await this.createOnce(`needs-action-notice:${hour}`, config.jobTypes.GENERAL,
+                { command: config.hold.noticeCommand, args: [], max_timeout: 120 }, { notBefore: (hour + 1) * 3600 });
+        } catch (error) {
+            console.error('Notice about messages that need action could not be created:', error);
+        }
+    }
+
+    async getSetting(key) {
+        const row = await this.db.get(`SELECT setting_value FROM settings WHERE setting_key = ?`, [key]);
+        return row ? row.setting_value : null;
+    }
+
+    async markSending(id) {
+        const job = await this.getById(id);
+        if (!job) return;
+        await this.db.run(
+            `UPDATE jobs SET result = ?, updated_at = datetime('now', 'localtime') WHERE id = ? AND status = 'processing'`,
+            [JSON.stringify({ ...Job.noteOf(job), sending: true }), id]
+        );
+    }
+
+    static noteOf(job) {
+        try {
+            return JSON.parse(job.result) || {};
+        } catch (e) {
+            return {};
         }
     }
 
@@ -126,7 +200,7 @@ class Job {
 
     async getProcessing() {
         return this.db.all(
-            `SELECT id, type, payload, worker_id, attempts, retry_count, is_retry_enabled,
+            `SELECT id, type, payload, result, worker_id, attempts, retry_count, is_retry_enabled,
                     CAST(strftime('%s', updated_at, 'utc') AS INTEGER) AS updated_epoch,
                     CAST(strftime('%s', 'now') AS INTEGER) - CAST(strftime('%s', updated_at, 'utc') AS INTEGER) AS idle_seconds
              FROM jobs WHERE status = 'processing'`
