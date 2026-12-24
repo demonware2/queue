@@ -152,6 +152,14 @@ class Job {
         }
     }
 
+    async saveSetting(key, value) {
+        await this.db.run(
+            `INSERT INTO settings (setting_key, setting_value) VALUES (?, ?)
+             ON CONFLICT (setting_key) DO UPDATE SET setting_value = excluded.setting_value, updated_at = datetime('now', 'localtime')`,
+            [key, String(value)]
+        );
+    }
+
     async getSetting(key) {
         const row = await this.db.get(`SELECT setting_value FROM settings WHERE setting_key = ?`, [key]);
         return row ? row.setting_value : null;

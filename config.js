@@ -48,6 +48,11 @@ const config = {
     noticeCommand: 'queue:notify-needs-action',
     maxInterruptions: 3,
   },
+  inbox: {
+    inbox: 'queue:inbox',
+    taken: 'queue:inbox:taken',
+    rejected: 'queue:inbox:rejected',
+  },
   retry: {
     maxCount: 10,
     minDelayMinutes: 1,

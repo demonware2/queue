@@ -5,8 +5,14 @@ const Job = require('./models/job');
 const Worker = require('./models/worker');
 const QueueService = require('./services/queue');
 const WorkerManager = require('./services/worker-manager');
+const JobInbox = require('./services/job-inbox');
 const config = require('./config');
 const { getHoldDays, normalizeRecoveryOptions, scheduleRetry, recoverInterruptedJobs, reapStaleJobs } = require('./services/job-recovery');
+
+const SETTING_RULES = {
+    hold_days: (value) => Number.isInteger(Number(value)) && Number(value) >= 1 && Number(value) <= 30,
+    needs_action_notified_at: (value) => /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(value),
+};
 
 async function startServer() {
     const db = await initDatabase();
@@ -306,6 +312,22 @@ async function startServer() {
         }
     });
 
+    app.put('/api/settings/:key', async (req, res) => {
+        try {
+            const { key } = req.params;
+            const { value } = req.body;
+            if (!Object.hasOwn(SETTING_RULES, key) || !SETTING_RULES[key](value)) {
+                return res.status(400).json({ error: 'Invalid setting' });
+            }
+
+            await jobModel.saveSetting(key, value);
+            res.json({ success: true });
+        } catch (error) {
+            console.error('Error saving setting:', error);
+            res.status(500).json({ error: error.message });
+        }
+    });
+
     app.get('/api/jobs/next/:type', async (req, res) => {
         try {
             const job = await jobModel.getNextPending(req.params.type);
@@ -450,12 +472,15 @@ async function startServer() {
         });
     }, config.recovery.reaperIntervalMinutes * 60 * 1000);
 
+    const jobInbox = new JobInbox();
     app.listen(config.server.port, () => {
         console.log(`Server running on port ${config.server.port}`);
+        jobInbox.run();
     });
 
     process.on('SIGINT', async () => {
         console.log('Shutting down...');
+        jobInbox.stop();
         await workerManager.shutdown();
         await queueService.shutdown();
         await db.close();
