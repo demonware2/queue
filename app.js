@@ -288,12 +288,13 @@ async function startServer() {
 
     app.post('/api/jobs/:id/hold', async (req, res) => {
         try {
-            const { until, reason, detail, needsAction } = req.body;
+            const { until, reason, detail, needsAction, pacing } = req.body;
             const status = await jobModel.hold(req.params.id, {
                 until,
                 reason: reason || 'unavailable',
                 detail: detail || null,
                 needsAction: needsAction === true,
+                pacing: pacing === true,
             }, await getHoldDays(jobModel));
             res.json({ status });
         } catch (error) {

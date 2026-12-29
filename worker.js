@@ -112,7 +112,7 @@ function setupEmailHealthCheck() {
 let configSub = null;
 
 if (workerType === config.jobTypes.EMAIL) {
-    emailService = new EmailService();
+    emailService = new EmailService(redis);
     configSub = redis.duplicate();
     configSub.subscribe('config:email-updated');
     configSub.on('message', async (channel, message) => {

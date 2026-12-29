@@ -119,11 +119,21 @@ class Job {
         }
     }
 
-    async hold(id, { until, reason, detail = null, needsAction = false, interruptions = undefined }, maxDays) {
+    async hold(id, { until, reason, detail = null, needsAction = false, interruptions = undefined, pacing = false }, maxDays) {
         const job = await this.getById(id);
         if (!job || job.status !== 'processing') return null;
 
         const now = Math.floor(Date.now() / 1000);
+        if (pacing) {
+            const paused = await this.db.run(
+                `UPDATE jobs SET status = 'pending', worker_id = NULL, next_attempt_at = datetime(?, 'unixepoch', 'localtime'),
+                        updated_at = datetime('now', 'localtime')
+                 WHERE id = ? AND status = 'processing'`,
+                [Math.max(Math.ceil(Number(until) || 0), now + 1), id]
+            );
+            return paused.changes === 0 ? null : 'pending';
+        }
+
         const previous = Job.noteOf(job);
         const heldSince = Number(previous.heldSince) || now;
         const expired = !needsAction && now - heldSince >= maxDays * 86400;

@@ -1,6 +1,7 @@
 const sqlite3 = require('sqlite3');
 const { open } = require('sqlite');
 const nodemailer = require('nodemailer');
+const EmailAccounts = require('./email-accounts');
 
 function isPermanentRecipientError(error) {
   const code = Number(error?.responseCode);
@@ -39,10 +40,11 @@ async function classifyFailure(error, transporter) {
 }
 
 class EmailService {
-  constructor() {
+  constructor(redis = null) {
     this.modules = new Map();
     this.configDbPath = process.env.CONFIG_DB_PATH;
     this.logDbPath = process.env.LOG_DB_PATH;
+    this.accounts = redis ? new EmailAccounts(redis, this.configDbPath) : null;
   }
 
   async init(module = 'Global') {
@@ -167,6 +169,7 @@ class EmailService {
 
   async logEmailAttempt(emailOptions, result, error = null, moduleOverride = null, usedBackup = false) {
     let db;
+    let logId = null;
     try {
       db = await open({
         filename: this.logDbPath,
@@ -194,7 +197,7 @@ class EmailService {
           ? emailOptions.cc.join(', ')
           : '';
 
-      await db.run(
+      const inserted = await db.run(
         `INSERT INTO email_log_queue (
             timestamp,
             service_type,
@@ -223,6 +226,7 @@ class EmailService {
         ]
       );
 
+      logId = inserted.lastID;
       await db.close();
       console.log(`Email attempt logged to database: ${status} (module: ${module})`);
     } catch (logError) {
@@ -232,6 +236,7 @@ class EmailService {
         try { await db.close(); } catch (_) {}
       }
     }
+    return logId;
   }
 
   _hold(error, emailOptions, state, { shared = false, ...failure }) {
@@ -245,12 +250,51 @@ class EmailService {
     return error;
   }
 
+  async _sendWithAccounts(accounts, emailOptions, targetModule, context) {
+    const { module, text, queuePriority, expiresAt, from, isRetryEnabled, retryDelay, retryCount, ...mail } = emailOptions;
+    mail.html = mail.html || (text ? text.replace(/\n/g, '<br>') : '');
+
+    const { account, info } = await this.accounts.send(accounts, mail, {
+      isUrgent: queuePriority === 'high' || Boolean(expiresAt),
+      beforeSending: () => (context.markSending ? context.markSending() : undefined),
+      log: (used, error, result) => this.logAccountAttempt(mail, result, error, targetModule, used, used !== accounts[0]),
+    });
+
+    return { success: true, messageId: info.messageId, response: info.response, usedBackup: account !== accounts[0], module: targetModule, account: account.name };
+  }
+
+  async logAccountAttempt(mail, result, error, module, account, isBackup) {
+    const from = `"${account.from_name}" <${account.from_email}>`;
+    const id = await this.logEmailAttempt({ ...mail, from }, result, error, module, isBackup);
+    if (!id) return;
+
+    let db;
+    try {
+      db = await open({ filename: this.logDbPath, driver: sqlite3.Database });
+      await db.run('UPDATE email_log_queue SET account_name = ? WHERE id = ?', [account.name, id]);
+    } catch (logError) {
+      console.error('Failed to log the e-mail account:', logError.message);
+    } finally {
+      if (db) await db.close();
+    }
+  }
+
   async sendEmail(emailOptions, context = {}) {
     const targetModule = emailOptions.module || 'Global';
 
     if (emailOptions.expiresAt && Date.now() / 1000 >= emailOptions.expiresAt) {
       await this.logEmailAttempt(emailOptions, null, new Error('Skipped: expired before it could be sent'), targetModule);
       return { success: false, skipped: 'expired' };
+    }
+
+    if (this.accounts) {
+      let accounts;
+      try {
+        accounts = await this.accounts.getAccounts(targetModule);
+      } catch (error) {
+        throw this._hold(error, emailOptions, null, { reason: 'mail_settings_missing' });
+      }
+      if (accounts.length) return this._sendWithAccounts(accounts, emailOptions, targetModule, context);
     }
 
     if (!this.modules.has(targetModule)) {

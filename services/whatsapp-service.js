@@ -16,6 +16,7 @@ const READY_WAIT_MS = 45000;
 const OTP_READY_WAIT_MS = 10000;
 const OTP_MIN_LIFETIME_SECONDS = 60;
 const POLL_MS = 15000;
+const SHORT_DELAY_MS = 5000;
 const HOLD_RETRY_MS = 5 * 60 * 1000;
 const HOLD_MAX_MS = 30 * 60 * 1000;
 const RESERVE_LUA = `
@@ -125,6 +126,9 @@ class WhatsAppService {
 
             const reservation = await this._reserve(engine.sender, target, payload.message, settings, isGroup, payload.isOtp === true, payload.reference);
             if (reservation.result === 'delay') {
+                if (!payload.isOtp && reservation.waitMs > SHORT_DELAY_MS) {
+                    return this._hold(payload, 'delay', holdKey, Date.now() + reservation.waitMs);
+                }
                 await sleep(Math.min(reservation.waitMs, this.pollMs));
                 continue;
             }
@@ -186,6 +190,12 @@ class WhatsAppService {
     }
 
     async _throwHeld(payload, target, baseUrl, { reason, until, detail }, context) {
+        if (reason === 'delay') {
+            const pause = new Error('WhatsApp message waits for the delay of its sender');
+            pause.hold = { reason, until: Math.ceil(until / 1000), pacing: true };
+            throw pause;
+        }
+
         if (reason !== context.heldReason) {
             await this._report(payload, target, baseUrl, { status: 'queued', reason });
         }
