@@ -49,7 +49,7 @@ class YouTubeService {
   }
 
   async runUpload(payload) {
-    const { recording_id, privacy = 'unlisted' } = payload || {};
+    const { recording_id, file_id, privacy = 'unlisted' } = payload || {};
     if (!recording_id) {
       throw new Error('recording_id is required for YouTube upload.');
     }
@@ -59,7 +59,9 @@ class YouTubeService {
     const sparkPath = process.env.SIROUM_SPARK_PATH || process.env.BACKUP_SPARK_PATH || '/var/www/html/biroumum/spark';
     const commandPrefix = (process.env.BACKUP_COMMAND_PREFIX || process.env.GIT_DEPLOY_COMMAND_PREFIX || 'php83').replace(/^["']|["']$/g, '').trim();
 
-    let fullCommand = `${commandPrefix} ${sparkPath} zoom:youtube-upload --recording_id ${recording_id} --privacy ${privacy}`;
+    let fullCommand = file_id
+      ? `${commandPrefix} ${sparkPath} zoom:process-youtube-upload --file_id ${Number(file_id)} --privacy ${privacy}`
+      : `${commandPrefix} ${sparkPath} zoom:youtube-upload --recording_id ${recording_id} --privacy ${privacy}`;
 
     console.log('[YouTubeService] Running:', fullCommand);
 
