@@ -12,6 +12,7 @@ const DocConverterService = require('./services/doc-converter-service');
 const WebhookService = require('./services/webhook-service');
 const DelayedInputService = require('./services/delayed-input-service');
 const TelegramService = require('./services/telegram-service');
+const DiscordService = require('./services/discord-service');
 const PushNotificationService = require('./services/push-notification-service');
 const BackupService = require('./services/backup-service');
 const GitDeployService = require('./services/git-deploy-service');
@@ -44,6 +45,7 @@ let docConverterService = null;
 let webhookService = null;
 let delayedInputService = null;
 let telegramService = null;
+let discordService = null;
 let pushNotificationService = null;
 let backupService = null;
 let gitDeployService = null;
@@ -156,6 +158,10 @@ if (workerType === config.jobTypes.DELAYED_INPUT) {
 
 if (workerType === config.jobTypes.TELEGRAM) {
     telegramService = new TelegramService(redis);
+}
+
+if (workerType === config.jobTypes.DISCORD) {
+    discordService = new DiscordService(redis);
 }
 
 if (workerType === config.jobTypes.PUSH_NOTIFICATION) {
@@ -395,6 +401,8 @@ async function processJob(job, preclaimed = false) {
             result = await webhookService.send(job.payload);
         } else if (job.type === config.jobTypes.TELEGRAM && telegramService) {
             result = await telegramService.sendMessage(job.payload);
+        } else if (job.type === config.jobTypes.DISCORD && discordService) {
+            result = await discordService.sendMessage(job.payload);
         } else if (job.type === config.jobTypes.PUSH_NOTIFICATION && pushNotificationService) {
             result = await pushNotificationService.sendNotification(job.payload);
         } else if (job.type === config.jobTypes.WEB_CRAWL && webCrawlService) {

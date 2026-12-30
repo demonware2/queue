@@ -22,6 +22,7 @@ const config = {
     WEBHOOK: 'webhook',
     DELAYED_INPUT: 'delayed_input',
     TELEGRAM: 'telegram',
+    DISCORD: 'discord',
     PUSH_NOTIFICATION: 'push_notification',
     AI_SANDBOX: 'ai_sandbox',
     LITE_LLM: 'lite_llm',

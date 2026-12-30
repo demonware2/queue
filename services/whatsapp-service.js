@@ -270,6 +270,9 @@ class WhatsAppService {
         const otpMin = Number(settings.otp_delay_min_seconds) * 1000;
         const otpMax = Math.max(otpMin, Number(settings.otp_delay_max_seconds) * 1000);
         const otpDelay = Math.floor(otpMin + Math.random() * (otpMax - otpMin));
+        const dayLimit = isOtp
+            ? Number(settings.limit_per_day)
+            : Math.max(1, Number(settings.limit_per_day) - (Number(settings.otp_reserve_per_day) || 0));
         const body = String(message).replace(/\s*_Ref:\s*#[a-zA-Z0-9]+_\s*$/i, '');
         const hash = crypto.createHash('sha1').update(`${target}|${body}`).digest('hex');
 
@@ -282,7 +285,7 @@ class WhatsAppService {
             RESERVE_LUA, 6,
             sentKey, `whatsapp:next_at:${sender}`, recipientKey, dedupeKey,
             `whatsapp:otp_next_at:${sender}`, `whatsapp:otp_count:${target}`,
-            now, delay, settings.limit_30_minutes, settings.limit_5_hours, settings.limit_per_day, dayStart,
+            now, delay, settings.limit_30_minutes, settings.limit_5_hours, dayLimit, dayStart,
             isGroup ? 0 : settings.limit_per_recipient_day, member,
             isOtp ? 1 : 0, otpDelay, settings.limit_otp_per_hour, reference || member
         );
